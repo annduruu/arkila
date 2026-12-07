@@ -104,5 +104,33 @@ end $$;
 revoke all on function submit_request(jsonb), my_requests(text[]), cancel_request(text, text) from public;
 grant execute on function submit_request(jsonb), my_requests(text[]), cancel_request(text, text) to anon, authenticated;
 
+-- Bug reports from the "Report a bug" button (bug.js). Anyone can SEND one through submit_bug; only staff can read, fix or delete them.
+create table if not exists bug_reports (
+  id bigint generated always as identity primary key, data jsonb not null, ip text,
+  status text not null default 'open', created_at timestamptz not null default now());
+alter table bug_reports enable row level security;
+create index if not exists bug_reports_ip_idx on bug_reports (ip, created_at);
+drop policy if exists staff_bugs on bug_reports; create policy staff_bugs on bug_reports for all to authenticated using (is_staff()) with check (is_staff());
+
+create or replace function submit_bug(p jsonb) returns jsonb language plpgsql security definer set search_path = public as $$
+declare msg text := trim(coalesce(p ->> 'msg', ''));
+        v_ip text := nullif(trim(split_part(coalesce(nullif(current_setting('request.headers', true), '')::json ->> 'x-forwarded-for', ''), ',', 1)), '');
+        errs jsonb := case when jsonb_typeof(p -> 'errs') = 'array' then p -> 'errs' else '[]'::jsonb end;
+begin
+  if coalesce(p ->> 'hp', '') <> '' then return jsonb_build_object('ok', true); end if;  -- spam trap
+  if length(msg) < 5 or length(msg) > 2000 or length(p::text) > 6000 then raise exception 'bad report'; end if;
+  if v_ip is not null and (select count(*) from bug_reports where ip = v_ip and created_at > now() - interval '1 hour') >= 5 then raise exception 'slow down'; end if;
+  if (select count(*) from bug_reports where created_at > now() - interval '10 minutes') >= 30 then raise exception 'busy'; end if;
+  -- only these fields are kept, each as short text; anything else the website sends is dropped
+  insert into bug_reports (data, ip) values (jsonb_build_object(
+    'msg', msg, 'contact', left(coalesce(p ->> 'contact', ''), 120), 'page', left(coalesce(p ->> 'page', ''), 200),
+    'ua', left(coalesce(p ->> 'ua', ''), 300), 'vw', left(coalesce(p ->> 'vw', ''), 20), 'lang', left(coalesce(p ->> 'lang', ''), 20),
+    'ver', left(coalesce(p ->> 'ver', ''), 20), 'kind', case when p ->> 'kind' = 'admin' then 'admin' else 'site' end,
+    'errs', (select coalesce(jsonb_agg(left(e, 200)), '[]'::jsonb) from (select jsonb_array_elements_text(errs) e limit 5) t)), v_ip);
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function submit_bug(jsonb) from public;
+grant execute on function submit_bug(jsonb) to anon, authenticated;
+
 -- LAST STEP: your admin email (change it, then run).
 insert into staff (email) values ('you@example.com') on conflict do nothing;
